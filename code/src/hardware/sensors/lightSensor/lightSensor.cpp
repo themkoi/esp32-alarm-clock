@@ -424,8 +424,12 @@ int getMmwaveState()
 float getLightLevel()
 {
     static uint32_t lastRead = 0;
+    static uint32_t highReadingStart = 0;
 
-    if (millis() - lastRead >= 400)
+    const uint32_t READ_INTERVAL = 400;
+    const uint32_t HIGH_CONFIRM_TIME = 2000;
+
+    if (millis() - lastRead >= READ_INTERVAL)
     {
         lastRead = millis();
 
@@ -433,8 +437,34 @@ float getLightLevel()
 
         if (!isnan(currentLightLevel))
         {
-            // Apply exponential moving average filter using the defined macro
-            lightLevel = (LIGHT_ALPHA * currentLightLevel) + ((1.0f - LIGHT_ALPHA) * lightLevel);
+            bool acceptReading = false;
+
+            // Lower readings are accepted immediately
+            if (currentLightLevel <= lightLevel)
+            {
+                acceptReading = true;
+                highReadingStart = 0;
+            }
+            else
+            {
+                // Higher readings need confirmation
+                if (highReadingStart == 0)
+                {
+                    highReadingStart = millis();
+                }
+                else if (millis() - highReadingStart >= HIGH_CONFIRM_TIME)
+                {
+                    acceptReading = true;
+                    highReadingStart = 0;
+                }
+            }
+
+            // Apply exponential moving average
+            if (acceptReading)
+            {
+                lightLevel = (LIGHT_ALPHA * currentLightLevel) +
+                             ((1.0f - LIGHT_ALPHA) * lightLevel);
+            }
         }
     }
 
