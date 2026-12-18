@@ -53,9 +53,18 @@ void wakeUpAndRestoreState()
   if (!ringing)
   {
     vTaskResume(menuTaskHandle);
+    // BUGFIX (core asymmetry): oledWakeupTask and dimmingTask are suspended by
+    // enableSleep() but were only ever resumed on the AC-reconnect path, so after
+    // a battery wake they stayed suspended and the OLED could never come back up.
+    vTaskResume(oledWakeupTaskHandle);
+    vTaskResume(dimmingTaskHandle);
   }
 
   oledMana.enable();
+  // BUGFIX (display never turns on): enable() only sends DISPLAYON and does not
+  // touch SETCONTRAST, so the panel came back up stuck at MIN_CONTRAST left behind
+  // by the fadeOut() in enableSleep(). fadeIn() restores the contrast.
+  oledMana.fadeIn();
   enableLedDisplay();
 
   wokeUp = true;
@@ -87,7 +96,6 @@ bool checkPower()
 void manageBattery(void *parameter)
 {
   const unsigned long batCheInterval = 15000;
-  const unsigned long batteryWaitTimeout = 3000;
 
   unsigned long lastRunBatChe = 0;
   unsigned long batterySettingsTime = 0;
@@ -113,6 +121,10 @@ void manageBattery(void *parameter)
       lastRunBatChe = now;
 
       batteryVoltage = getBatteryVoltage();
+      // BUGFIX (B1): powerConnected was only read once before the loop, so a
+      // missed MCP 5V interrupt meant USB plug-in was never detected. Re-poll it
+      // here (the MCP interrupt remains the fast path; this is the safety net).
+      powerConnected = checkPower();
 
       if (powerConnected)
       {
@@ -194,7 +206,9 @@ void manageBattery(void *parameter)
         batterySettingsTime = now;
       }
 
-      if (now - batterySettingsTime >= batteryWaitTimeout)
+      // BUGFIX (B2): was hard-coded to 3000, ignoring BATTERY_WAIT_TIMEOUT (30000),
+      // so the device slept ~3s after power loss instead of the intended 30s window.
+      if (now - batterySettingsTime >= BATTERY_WAIT_TIMEOUT)
       {
         waitingForPower = false;
         batterySleepMode = true;
@@ -244,6 +258,13 @@ void manageBattery(void *parameter)
     {
       inputDetected = false;
 
+      // BUGFIX (display turns off ~1 s after an input-wake): the Battery task owns
+      // the display while batterySleepMode is active, so it must also HOLD it on.
+      // Refresh the auto-off hold and restore contrast if the panel got dimmed,
+      // on EVERY input (not just the first of the session), so the display stays
+      // visible for the whole awake window instead of fading out a second later.
+      displayHoldUntil = millis() + DISPLAY_HOLD_DELAY;
+
       if (!waitForInput)
       {
         Serial.println("Input detected during battery mode");
@@ -254,6 +275,11 @@ void manageBattery(void *parameter)
 
         setLedIntensity(2);
         showCurrentTime();
+      }
+      else if (oledMana.dimmed || !oledMana.ScreenEnabled)
+      {
+        oledMana.enable();
+        oledMana.fadeIn();
       }
 
       wakeupTime = now;
@@ -477,7 +503,10 @@ void enableSleep()
   syncTimeLibWithRTC();
   checkAlarms();
 
-  inputDetected = false;
+  // BUGFIX (B3): do NOT clear inputDetected here. It holds the input that woke us
+  // (e.g. the button press); clearing it made manageBattery miss the wake and go
+  // straight back to sleep. The consumers (manageBattery / oledWakeupTask) clear
+  // it themselves once they have handled it.
 
   delay(200);
 }

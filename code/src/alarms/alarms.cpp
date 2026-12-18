@@ -644,7 +644,10 @@ bool fetchInitialLightState()
   if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == SSID1)
   {
     HTTPClient http;
-    String url = "http://" + String(LIGHT_IP) + "/gateways/4276/RGB/";
+    // New light hub API (cyd_milighthub): GET /api/state returns
+    // {"on":true|false, ...}. LIGHT_IP already includes "http://" and a
+    // trailing slash, e.g. "http://192.168.88.74/".
+    String url = String(LIGHT_IP) + "api/state";
     http.begin(url);
 
     int httpResponseCode = http.GET();
@@ -655,11 +658,11 @@ bool fetchInitialLightState()
       JsonDocument doc;
       DeserializationError error = deserializeJson(doc, payload);
 
-      if (!error && doc["state"].is<String>())
+      if (!error && doc["on"].is<bool>())
       {
-        String state = doc["state"].as<String>();
+        bool on = doc["on"].as<bool>();
         http.end();
-        return (state == "ON");
+        return on;
       }
     }
     http.end();
@@ -669,24 +672,17 @@ bool fetchInitialLightState()
 
 void sendOnPostRequest(bool instant)
 {
+  (void)instant; // new hub API always fades; there is no transition parameter
   if ((WiFi.status() == WL_CONNECTED))
   {
     if (WiFi.SSID() == SSID1)
     {
       HTTPClient http;
 
-      http.begin(LIGHT_GATE);
-      http.addHeader("Content-Type", "application/json");
+      // New light hub API: GET /api/cmd?cmd=on
+      http.begin(String(LIGHT_IP) + "api/cmd?cmd=on");
 
-      int httpResponseCode = 0;
-      if (instant)
-      {
-        httpResponseCode = http.POST("{\"state\": \"ON\"}");
-      }
-      else
-      {
-        httpResponseCode = http.POST("{\"state\": \"ON\", \"transition\": 300}");
-      }
+      int httpResponseCode = http.GET();
 
       if (httpResponseCode > 0)
       {
@@ -707,24 +703,17 @@ void sendOnPostRequest(bool instant)
 
 void sendOffPostRequest(bool instant)
 {
+  (void)instant; // new hub API always fades; there is no transition parameter
   if ((WiFi.status() == WL_CONNECTED))
   {
     if (WiFi.SSID() == SSID1)
     {
       HTTPClient http;
 
-      http.begin(LIGHT_GATE);
-      http.addHeader("Content-Type", "application/json");
+      // New light hub API: GET /api/cmd?cmd=off
+      http.begin(String(LIGHT_IP) + "api/cmd?cmd=off");
 
-      int httpResponseCode = 0;
-      if (instant)
-      {
-        httpResponseCode = http.POST("{\"state\": \"OFF\"}");
-      }
-      else
-      {
-        httpResponseCode = http.POST("{\"state\": \"OFF\", \"transition\": 30}");
-      }
+      int httpResponseCode = http.GET();
 
       if (httpResponseCode > 0)
       {
@@ -751,10 +740,10 @@ void sendTogglePostRequest()
     {
       HTTPClient http;
 
-      http.begin(LIGHT_GATE);
-      http.addHeader("Content-Type", "application/json");
+      // New light hub API: GET /api/cmd?cmd=toggle
+      http.begin(String(LIGHT_IP) + "api/cmd?cmd=toggle");
 
-      int httpResponseCode = http.POST("{\"command\": \"toggle\"}");
+      int httpResponseCode = http.GET();
 
       if (httpResponseCode > 0)
       {

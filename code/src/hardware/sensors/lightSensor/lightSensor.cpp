@@ -85,6 +85,19 @@ void oledWakeupTask(void *pvParameters)
     {
         if (useAllButtons() != None || useAllTouch().touched == true || inputDetected == true)
         {
+            // BUGFIX (battery fade flicker): while the battery sleep state machine
+            // (batterySleepMode in battery.cpp) is active the Battery task owns the
+            // display state (it fades in on wake and fades out when it sleeps again).
+            // If oledWakeupTask grabbed the input too, it suspended dimmingTask and
+            // ran its own DIM_DELAY hold followed by fadeOut()/dimOledDisplay() ->
+            // the screen faded out and in again. Yield the input here instead and
+            // let the Battery task handle it (it clears inputDetected itself).
+            if (batterySleepMode)
+            {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
+
             vTaskSuspend(dimmingTaskHandle);
             Serial.println("Button pressed");
             Serial.println("Setting max brightness");
@@ -187,12 +200,28 @@ void dimmingTask(void *pvParameters)
 
         if (currentMillis - previousMillisDimming >= intervalDimming)
         {
-            dimLedDisplay(true);
-            dimOledDisplay();
-            maxBrightness = false;
-
-            Serial.println("dimming OLED accordingly: " + String(lightLevel));
             previousMillisDimming = currentMillis;
+
+            // BUGFIX (display turns off ~1 s after an input-wake in battery mode):
+            // wakeUpAndRestoreState() fades the display in and resumes this task,
+            // but oledWakeupTask yields all input while batterySleepMode is active
+            // (see its BUGFIX above) and therefore never sets displayHoldUntil.
+            // Running dimOledDisplay()/dimLedDisplay() here killed the display on
+            // the first 1 s cycle after every wake (dark-room path AND the inverted
+            // keep-on branch). While the battery sleep state machine is active the
+            // Battery task owns the display, so skip dimming entirely here.
+            if (batterySleepMode)
+            {
+                maxBrightness = false;
+            }
+            else
+            {
+                dimLedDisplay(true);
+                dimOledDisplay();
+                maxBrightness = false;
+
+                Serial.println("dimming OLED accordingly: " + String(lightLevel));
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -206,7 +235,6 @@ bool shouldTurnOffOled(int lux)
         return false;
     }
 
-    static const int offThreshold = OLED_DISABLE_THRESHOLD;
     static const int onThreshold = OLED_DISABLE_THRESHOLD + 10;
     static bool isDisplayOff = false;
 
@@ -214,7 +242,7 @@ bool shouldTurnOffOled(int lux)
     {
         isDisplayOff = false;
     }
-    else if (!isDisplayOff && lux < offThreshold)
+    else if (!isDisplayOff && lux < OLED_DISABLE_THRESHOLD)
     {
         isDisplayOff = true;
     }
@@ -289,52 +317,60 @@ bool disableHysteresisState = false;
 
 void dimLedDisplay(bool checkForOff)
 {
-    if (lightLevel < 5000)
+    // BUGFIX (random max brightness): the old `if (lightLevel < 5000)` gate had
+    // no else branch — once lightLevel reached >= 5000 (easy with a corrupted
+    // sensor read amplified by the driver's compensation polynomial) ALL
+    // dimming was skipped and the 7-seg display froze at whatever intensity was
+    // set last (often MAX right after an input boost). Clamp into a sane range
+    // instead of skipping: values above the mapping ceiling saturate to the same
+    // full brightness the gate intended, but the disable/hysteresis bookkeeping
+    // keeps running, so the display can never stay frozen. The clamp also keeps
+    // the float -> uint16_t conversion in mapLedWithHysteresis() in range.
+    const float lux = constrain(lightLevel, 0.0f, 10000.0f);
+
+    if (xSemaphoreTake(LedMut, portMAX_DELAY))
     {
-        if (xSemaphoreTake(LedMut, portMAX_DELAY))
+        if (disableHysteresisState)
         {
-            if (disableHysteresisState)
-            {
-                if (lightLevel > LED_DISABLE_THRESHOLD + 6)
-                    disableHysteresisState = false;
-            }
-            else
-            {
-                if (lightLevel <= LED_DISABLE_THRESHOLD - 0.5 && checkForNight())
-                    disableHysteresisState = true;
-            }
-
-            if (disableHysteresisState && checkForOff == true)
-            {
-                if (millis() < displayHoldUntil)
-                {
-                    xSemaphoreGive(LedMut);
-                    return;
-                }
-                
-                if (lockI2C())
-                {
-                    LedDisplay.clear();
-                    unlockI2C();
-                }
-                LedDisplayOn = false;
-            }
-            else if (lightLevel > LED_DIM_THRESHOLD)
-            {
-                LedDisplayOn = true;
-                uint8_t brightness = mapLedWithHysteresis(lightLevel);
-                setLedIntensity(brightness);
-                Serial.println("Brightness of Led display " + String(brightness));
-            }
-            else
-            {
-                LedDisplayOn = true;
-                setLedIntensity(0);
-                Serial.println("Brightness of Led display 0");
-            }
-
-            xSemaphoreGive(LedMut);
+            if (lux > LED_DISABLE_THRESHOLD + 6)
+                disableHysteresisState = false;
         }
+        else
+        {
+            if (lux <= LED_DISABLE_THRESHOLD - 0.5 && checkForNight())
+                disableHysteresisState = true;
+        }
+
+        if (disableHysteresisState && checkForOff == true)
+        {
+            if (millis() < displayHoldUntil)
+            {
+                xSemaphoreGive(LedMut);
+                return;
+            }
+            
+            if (lockI2C())
+            {
+                LedDisplay.clear();
+                unlockI2C();
+            }
+            LedDisplayOn = false;
+        }
+        else if (lux > LED_DIM_THRESHOLD)
+        {
+            LedDisplayOn = true;
+            uint8_t brightness = mapLedWithHysteresis(lux);
+            setLedIntensity(brightness);
+            Serial.println("Brightness of Led display " + String(brightness));
+        }
+        else
+        {
+            LedDisplayOn = true;
+            setLedIntensity(0);
+            Serial.println("Brightness of Led display 0");
+        }
+
+        xSemaphoreGive(LedMut);
     }
 }
 
@@ -343,7 +379,13 @@ bool checkForNight()
     if (isWeatherAvailable == false)
     {
         time_t currentTime = now();
-        int weekdayIndex = weekday(currentTime) - 1;
+        // BUGFIX (random max brightness on Sundays): TimeLib weekday() returns
+        // 0-6 with 0 = Sunday, so the old `weekday() - 1` indexed alarms[-1] on
+        // Sundays — an out-of-bounds read whose fresh garbage every second made
+        // checkForNight() (and thus the LED brightness cap 15<->7 and the OLED
+        // fade contrast) flip randomly. Map Sunday to index 6 (indices 0-5 keep
+        // their Mon-Sat behavior); no more OOB access.
+        int weekdayIndex = (weekday(currentTime) == 0) ? 6 : weekday(currentTime) - 1;
 
         int currentHour = hour();
 
@@ -374,7 +416,10 @@ bool checkForNight()
 
 int getMmwaveState()
 {
-    String url = String(LIGHT_IP) + "mmwave";
+    // New light hub API (cyd_milighthub): GET /api/state returns
+    // {"on":..., "mmwave":<enabled>, "presence":<state-machine-latched detection>, ...}.
+    // "presence" is the filtered mmWave state (set by the hub's state machine).
+    String url = String(LIGHT_IP) + "api/state";
     String jsonString;
     const int maxRetries = 3;
 
@@ -409,9 +454,13 @@ int getMmwaveState()
         return 3;
     }
 
-    bool state = jsonDoc["Detected"];
+    if (!jsonDoc["presence"].is<bool>())
+    {
+        Serial.println("No presence field in hub state");
+        return 3;
+    }
 
-    if (state)
+    if (jsonDoc["presence"].as<bool>())
     {
         Serial.println("Detected mmWave");
         return 1;
@@ -428,15 +477,35 @@ float getLightLevel()
 
     const uint32_t READ_INTERVAL = 400;
     const uint32_t HIGH_CONFIRM_TIME = 2000;
+    // BUGFIX (random max brightness): a corrupted/failed VEML6030 read used to
+    // poison the EMA: readGain() decode failures return UNKNOWN_ERROR (-1),
+    // which the old "lower readings are accepted immediately" rule dragged
+    // lightLevel toward, and the driver's datasheet-extrapolated
+    // _luxCompensation() polynomial turns a garbage 16-bit value into 10^4-10^8
+    // "lux", latching lightLevel >= 5000 and freezing dimLedDisplay() at max.
+    // Reject non-finite/negative readings outright and clamp the rest to a
+    // physically sane ceiling (the LED mapping saturates at LED_MAP_MAX_LIGHT
+    // = 100 lux anyway, so nothing is lost for the UI).
+    const float MAX_VALID_LUX = 10000.0f;
 
     if (millis() - lastRead >= READ_INTERVAL)
     {
         lastRead = millis();
 
-        float currentLightLevel = lightMeter.readLight();
-
-        if (!isnan(currentLightLevel))
+        // BUGFIX: readLight() performs several I2C transactions (gain, integ
+        // time, data register) and this function runs from three tasks
+        // concurrently; wrap the whole read in the shared I2C mutex so the
+        // register reads can't interleave into corrupted values.
+        float currentLightLevel = NAN;
+        if (lockI2C())
         {
+            currentLightLevel = lightMeter.readLight();
+            unlockI2C();
+        }
+
+        if (isfinite(currentLightLevel) && currentLightLevel >= 0.0f)
+        {
+            currentLightLevel = constrain(currentLightLevel, 0.0f, MAX_VALID_LUX);
             bool acceptReading = false;
 
             // Lower readings are accepted immediately

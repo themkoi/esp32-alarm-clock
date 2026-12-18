@@ -70,9 +70,16 @@ void showCurrentTime()
 
 void updateIntensity()
 {
-  int step = (targetIntensity > currentIntensity) ? 1 : -1;
-  currentIntensity = targetIntensity;
-  for (int i = currentIntensity; i != targetIntensity; i += step)
+  // BUGFIX (brightness "pops" instead of fades, BUGS #7/#90): the old code
+  // assigned currentIntensity = targetIntensity BEFORE the ramp loop, so the
+  // loop condition was never true and every brightness change jumped
+  // instantly to its target — input-driven boosts read as random "pops" to
+  // max brightness. Ramp from the actual current value and snapshot the
+  // target so a concurrent setLedIntensity() can't redirect the loop into
+  // never terminating (the loop condition re-reads the target every step).
+  uint8_t target = targetIntensity;
+  int step = (target > currentIntensity) ? 1 : -1;
+  for (int i = currentIntensity; i != (int)target; i += step)
   {
     if (lockI2C())
     {
@@ -82,6 +89,8 @@ void updateIntensity()
       delay(30);
     }
   }
+
+  currentIntensity = target;
 
   if (lockI2C())
   {

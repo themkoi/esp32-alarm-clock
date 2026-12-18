@@ -185,21 +185,33 @@ void loopGestureTask(void *parameter)
         }
 
         Serial.println("Proximity trigger fired once! Value: " + String(prox));
-        inputDetected = true;
 
-        // 1. Create and post ProximityState event
-        ProximityState p = {};
-        p.detected = true;
-        p.proxValue = prox;
-        p.timestamp = now;
-
-        setProximity(p);
-        tone(BUZZER_PIN, NOTE_B4, 30);
-
-        // 2. Trigger optional callback
-        if (onProximityDetected != nullptr)
+        // BUGFIX (random max brightness): this task wakes on every APDS9960
+        // proximity IRQ, and IRQs also fire from sensor noise/glitches and
+        // corrupted reads. Only treat the readout as real input when it
+        // actually exceeds the threshold — previously ANY wake set
+        // inputDetected, which boosted the LED display to max brightness,
+        // faded the OLED in and beeped the buzzer for a ghost detection.
+        // The interrupt disable/re-enable and suspend bookkeeping below still
+        // runs for every IRQ so the sensor state stays consistent.
+        if (prox >= PROXIMITY_THRESHOLD)
         {
-            onProximityDetected(prox);
+            inputDetected = true;
+
+            // 1. Create and post ProximityState event
+            ProximityState p = {};
+            p.detected = true;
+            p.proxValue = prox;
+            p.timestamp = now;
+
+            setProximity(p);
+            tone(BUZZER_PIN, NOTE_B4, 30);
+
+            // 2. Trigger optional callback
+            if (onProximityDetected != nullptr)
+            {
+                onProximityDetected(prox);
+            }
         }
 
         if (lockI2C())

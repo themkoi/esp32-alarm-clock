@@ -57,11 +57,14 @@ inkButtonStates useAllButtons()
     // }
     inkButtonStates buttonPressedTmp = buttonPressed;
 
-    // Serial.println("Used button by UI: " + getButtonString(buttonPressedTmp));
-    if (buttonPressedTmp != None)
-    {
-        inputDetected = true;
-    }
+    // BUGFIX (random max brightness): this is a non-consuming PEEK that is
+    // polled every 5-100 ms by oledWakeupTask, the battery state machine and
+    // the menu loops. It used to write inputDetected = true here, re-arming
+    // the input-driven brightness boost on every poll for as long as any
+    // button state was pending, so the 30 s max-brightness hold could refresh
+    // forever. Peek callers check the return value (or inputDetected)
+    // directly; real input consumers use useButton()/useButtonBack(), which
+    // still set the flag.
     buttMut.unlock();
     return buttonPressedTmp;
 }

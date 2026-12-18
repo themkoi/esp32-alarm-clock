@@ -27,5 +27,6 @@ extern bool LedDisplayOn;
 
 extern bool inputDetected;
 extern float lightLevel;
+extern unsigned long displayHoldUntil;
 
 

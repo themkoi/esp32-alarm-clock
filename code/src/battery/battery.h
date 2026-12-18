@@ -14,5 +14,6 @@ extern int batteryPercentage;
 extern bool powerConnected;
 extern bool charging;
 extern bool wentToSleep;
+extern bool batterySleepMode;
 extern bool goToSleep;
 extern float batteryVoltage;
