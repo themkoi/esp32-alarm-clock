@@ -47,13 +47,26 @@ int PageNumberToShow = 1;
 int LastPageShown = 1;
 
 unsigned long previousMillisMenu = 0;
-const long intervalMenu = 1000;
+const long intervalMenu = MAIN_PAGE_REFRESH_INTERVAL_MS;
 
 unsigned long lastCycle = 0;
-const unsigned long cycleInterneval = 1000;
+const unsigned long cycleInterneval = MAIN_PAGE_CYCLE_INTERVAL_MS;
 
 static bool lastTouched = false;
 static bool pressLocked = false;
+// When touch first read as released; a new press can only re-arm once the
+// release has been stable for TOUCH_RELEASE_DEBOUNCE_MS, so sensor bounce
+// inside one tap cannot cycle the page twice.
+static unsigned long lastUntouchedSince = 0;
+
+// Set while manual user input (touch, proximity, gestures) is seen this
+// cycle; consumed by the draw section to pick the fast transition speed for
+// manual page changes (automatic ones keep the normal, slower animation).
+static bool manualInputThisCycle = false;
+
+// Page the frame buffer / screen last showed. -1 = nothing drawn yet, so the
+// first visit to the main page transitions in from whatever was on screen.
+static int lastDrawnPage = -1;
 
 void drawPageIndicator(int startX, int startY)
 {
@@ -104,7 +117,9 @@ void manageKeys(bool butoonsPressed[])
         }
     }
 
-    if (keyPressed <= 2)
+    // keyPressed == -1 means "touched but no tracked key" (noise or an
+    // untracked key): ignore it instead of cycling the page.
+    if (keyPressed >= 0 && keyPressed <= 2)
     {
 
         cyclePagesUp();
@@ -127,6 +142,67 @@ void manageKeys(bool butoonsPressed[])
     }
 }
 
+// Render wrapper for the weather page (page 2 is currentWeather() plus a
+// page indicator, not a single show*Page() function). Used as the render
+// callback handed to the transition task.
+static void renderWeatherPage()
+{
+    currentWeather();
+    drawPageIndicator(112, 22);
+    oledMana.display();
+}
+
+// Hand a page change to the transition task: the task snapshots the current
+// screen, renders the new page with display() suppressed, and animates
+// between the two - all without blocking this task. fast = true runs the
+// short transition used for manual user interaction; false runs the slower
+// one for automatic page changes. If a transition is already running, the
+// new job simply starts after it - jobs are never dropped.
+static void queuePageTransition(int page, bool fast)
+{
+    void (*renderFn)() = nullptr;
+
+    switch (page)
+    {
+    case 1:
+        renderFn = showFirstPage;
+        break;
+    case 2:
+        renderFn = renderWeatherPage;
+        break;
+    case 3:
+        renderFn = showForecastPage;
+        break;
+    case 4:
+        renderFn = showInfoPage;
+        break;
+    case 5:
+        renderFn = showEnvSensorPage;
+        break;
+    case 6:
+        renderFn = showOptSensorPage;
+        break;
+    default:
+        return;
+    }
+
+    lastDrawnPage = page;
+    oledMana.startTransition(renderFn, fast);
+}
+
+// Render wrapper for the screensaver: initialize the flyer positions and
+// draw the first frame into the live buffer. Used as the transition target
+// when entering the screensaver from a normal page, so the idle entry is
+// animated like every other page change (the screensaver -> page direction
+// already animates via queuePageTransition()). display() inside
+// showScreensaver() is suppressed while the transition task renders, so the
+// panel is only updated by the animation itself.
+static void renderScreensaver()
+{
+    setupScreensaver();
+    showScreensaver();
+}
+
 void showMainPage()
 {
 #if GESTURES_ENABLED == true
@@ -137,6 +213,11 @@ void showMainPage()
 
     if (isGestured)
     {
+        manualInputThisCycle = true;
+        // Input keeps the main page alive: push back the screensaver timer
+        // so it can never turn on while input is detected.
+        lastExecutionTime = millis();
+
         if (g.gestureType == 4)
         {
             cyclePagesUp();
@@ -155,6 +236,11 @@ void showMainPage()
 
     if (isProximity == true)
     {
+        manualInputThisCycle = true;
+        // Input keeps the main page alive: push back the screensaver timer
+        // so it can never turn on while input is detected.
+        lastExecutionTime = millis();
+
         if (PageNumberToShow == 0)
         {
             cyclePagesUp();
@@ -170,48 +256,101 @@ void showMainPage()
     bool isTouched = t.touched;
 
     bool pressed = isTouched && !pressLocked;
-    bool released = !isTouched;
-
-    if (pressed)
-    {
-        pressLocked = true;
-
-        turnOffScreensaver();
-        manageKeys(t.butoonsPressed);
-        lastCycle = millis();
-
-        Serial.println("Pressed");
-    }
 
     if (isTouched)
     {
+        // Any touch observation cancels a pending release: the sensor can
+        // drop out for a few scans inside one tap, and treating that gap as
+        // a release would let the next burst count as a fresh press, moving
+        // the page twice for a single touch.
+        lastUntouchedSince = 0;
+
+        manualInputThisCycle = true;
+
+        if (pressed)
+        {
+            pressLocked = true;
+
+            turnOffScreensaver();
+            manageKeys(t.butoonsPressed);
+            lastCycle = millis();
+            // Input keeps the main page alive: push back the screensaver
+            // timer so it can never turn on while input is detected.
+            lastExecutionTime = millis();
+
+            Serial.println("Pressed");
+        }
+
         if (millis() - lastCycle >= cycleInterneval)
         {
             lastCycle = millis();
             turnOffScreensaver();
             manageKeys(t.butoonsPressed);
+            // Held input repeats: keep pushing the screensaver timer back so
+            // a long hold never lets it turn on mid-hold.
+            lastExecutionTime = millis();
         }
     }
-
-    if (released)
+    else
     {
-        pressLocked = false;
+        if (lastUntouchedSince == 0)
+        {
+            lastUntouchedSince = millis();
+        }
+        else if (millis() - lastUntouchedSince >= TOUCH_RELEASE_DEBOUNCE_MS)
+        {
+            // Release stable for the whole debounce window: the next touch
+            // counts as a fresh press.
+            pressLocked = false;
+            lastUntouchedSince = 0;
+        }
     }
 
     lastTouched = isTouched;
 
     unsigned long currentTime = millis();
+
+    // Manual input this cycle -> fast transition; automatic page changes
+    // (screensaver cycling, idle entry) keep the normal, slower animation.
+    bool manualThisCycle = manualInputThisCycle;
+    manualInputThisCycle = false;
+
     if (PageNumberToShow >= 1 && PageNumberToShow <= NUMBER_OF_PAGES)
     {
         if (currentTime - lastExecutionTime >= MAIN_PAGE_DURATION)
         {
-            lastExecutionTime = currentTime;
-            PageNumberToShow = 0;
-            previousMillisMenu = millis() - intervalMenu;
-            Serial.println("resetting menus");
-            setupScreensaver();
+            // Never start the screensaver while input is detected: the input
+            // handlers above push lastExecutionTime back on every
+            // touch/proximity/gesture observation, and inputDetected is the
+            // literal backstop (defer to the next cycle if it is set). Also
+            // do not start it (it clears the framebuffer) while the
+            // transition task is animating; retry on the next cycle.
+            if (inputDetected == false && !oledMana.transitionBusy())
+            {
+                lastExecutionTime = currentTime;
+                PageNumberToShow = 0;
+                previousMillisMenu = millis() - intervalMenu;
+                lastDrawnPage = 0;
+                Serial.println("resetting menus");
+                // BUGFIX: enter the screensaver through the transition
+                // pipeline instead of calling setupScreensaver() directly,
+                // so the normal page -> screensaver change is animated like
+                // the screensaver -> page change. Automatic entry uses the
+                // normal (slower) speed. While the job is pending/running,
+                // transitionBusy() keeps the screensaver branch below from
+                // drawing over the animation.
+                oledMana.startTransition(renderScreensaver, false);
+            }
         }
-        else
+        else if (PageNumberToShow != lastDrawnPage)
+        {
+            // Page changed: hand the new page to the transition task at the
+            // speed matching how the change happened (manual input -> fast,
+            // automatic -> normal). If a transition is already running this
+            // job simply starts after it, so page changes are never stuck.
+            queuePageTransition(PageNumberToShow, manualThisCycle);
+        }
+        else if (!oledMana.transitionBusy())
         {
             switch (PageNumberToShow)
             {
@@ -273,7 +412,7 @@ void showMainPage()
             Serial.println("turn off screensaver and cycle pages");
             cyclePagesUp();
         }
-        else
+        else if (!oledMana.transitionBusy())
         {
             showScreensaver();
         }

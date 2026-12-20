@@ -152,6 +152,18 @@ Supported country codes are "01"(world safe mode) "AT","AU","BE","BG","BR", "CA"
 
 #define N_FLYERS 5  // Number of flyers on screensaver
 
+// Main page cycling & frame transitions (oledDisplay/mainPage + hardware/display)
+#define MAIN_PAGE_REFRESH_INTERVAL_MS 1000 // How often the current main page is redrawn
+#define MAIN_PAGE_CYCLE_INTERVAL_MS 1000  // Hold-to-repeat interval when cycling pages with touch
+#define TOUCH_RELEASE_DEBOUNCE_MS 50     // How long touch must read released before a new press re-arms (absorbs sensor bounce inside one tap)
+#define TRANS_STEPS 20                    // Number of frames in a full page transition animation (automatic page changes)
+#define TRANS_STEP_DELAY_MS 5            // Pause between animation frames
+#define TRANS_FAST_STEPS 6               // Number of frames in the fast transition used for manual user interaction (touch/proximity/gestures); must be > 3
+#define TRANS_FAST_STEP_DELAY_MS 1       // Pause between frames of the fast transition
+#define TRANS_MAX_PIXELS 1536             // Max number of "moving dot" pixels matched between two frames
+#define TRANS_GRID_N 8                    // Grid of 16x16 px cells used to match moving dots
+#define TRANS_MUTEX_WAIT_MS 500           // How long the transition waits for the OLED mutex before giving up (a display owner suspended while holding it can never wedge the pipeline)
+
 // Buzzer
 #define BUZZER_PIN GPIO_NUM_18
 #define START_SOUND true // uncomment to enable start sound

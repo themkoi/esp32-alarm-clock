@@ -198,6 +198,10 @@ void startIdleAnimation()
             {
                 resetToDefaultMenu();
                 useButton();
+                // Let any main-page transition finish first (this input has
+                // already fast-forwarded it) so the menu cannot be painted
+                // over by a still-running animation afterwards.
+                oledMana.waitForTransition();
                 showMenu();
                 lastInputTime = millis();
                 currentState = IDLE;
@@ -377,6 +381,10 @@ void loopMenu()
         lastInputTime = millis();
         timerActive = false;
         menuRunning = true;
+        // A main-page transition might still be painting; let it settle
+        // (this button press fast-forwards it) before drawing the menu, or
+        // the animation's next frame would paint over the menu.
+        oledMana.waitForTransition();
         showMenu();
         if (menuRunning == true && previousMenuState == false)
         {
