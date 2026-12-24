@@ -132,6 +132,15 @@ void oledWakeupTask(void *pvParameters)
 
             while (millis() - lastActionTime < DIM_DELAY)
             {
+                // BUGFIX (display ownership on power transition): if the Battery
+                // task takes over (USB unplugged -> battery mode), stop the hold
+                // immediately instead of fading the display out DIM_DELAY seconds
+                // later and fighting the Battery task, which now owns the display.
+                if (batterySleepMode)
+                {
+                    break;
+                }
+
                 vTaskDelay(pdMS_TO_TICKS(5));
 
                 if (useAllButtons() != None || useAllTouch().touched == true || inputDetected == true)
@@ -147,6 +156,16 @@ void oledWakeupTask(void *pvParameters)
                     vTaskDelay(pdMS_TO_TICKS(5));
                 }
             }
+
+            // BUGFIX (display ownership on power transition): same as above -- if
+            // battery mode took over during the hold, skip the post-hold dimming
+            // (dimOledDisplay()/fadeOut()/dimLedDisplay()) and let the Battery
+            // task own the display from here on.
+            if (batterySleepMode)
+            {
+                continue;
+            }
+
             if (WiFi.isConnected() && WiFi.SSID() == SSID1)
             {
                 mmwaveState = getMmwaveState();

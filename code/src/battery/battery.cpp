@@ -2,6 +2,7 @@
 #include "rtcMem/rtcMem.h"
 #include "esp_pm.h"
 #include "esp_wifi.h"
+#include <mutex>
 
 int batteryPercentage;
 float batteryVoltage;
@@ -95,7 +96,9 @@ bool checkPower()
 
 void manageBattery(void *parameter)
 {
-  const unsigned long batCheInterval = 15000;
+  // BUGFIX: use the BAT_CHE_INTERVAL constant instead of a hard-coded 15000
+  // that duplicated it (a change to the constant would not have taken effect).
+  const unsigned long batCheInterval = BAT_CHE_INTERVAL;
 
   unsigned long lastRunBatChe = 0;
   unsigned long batterySettingsTime = 0;
@@ -178,8 +181,25 @@ void manageBattery(void *parameter)
 
       waitingForPower = true;
       setPowerSettings = false;
-      batterySleepMode = false;
+      // BUGFIX (battery-init display flash/off): batterySleepMode was left false
+      // for the whole 30 s waitingForPower window, so the display-ownership
+      // guards in oledWakeupTask ("yield while batterySleepMode") and dimmingTask
+      // ("skip dimming while batterySleepMode") did not apply. oledWakeupTask
+      // grabbed the input and boosted brightness while dimmingTask -- kept
+      // running because the repeated wakeUpAndRestoreState() calls below kept
+      // resuming it -- faded the panel out / disabled it ~1 s later: the display
+      // flashed on input and went off (dark room) or straight back down
+      // (bright room). Mark battery mode active from the moment the battery
+      // settings are applied so those tasks yield, exactly as they do once the
+      // sleep state machine is running.
+      batterySleepMode = true;
       waitForInput = false;
+      // Seed the awake-window timers: the batterySleepMode section is skipped
+      // while waitingForPower is true (see the gating below), so when the grace
+      // window ends these must not make the 5 s TIMER_WAKUP_TIME fire
+      // immediately (wakeupTime/initialWakeupTime start at 0).
+      wakeupTime = now;
+      initialWakeupTime = now;
 
       maxBrightness = false;
       inputDetected = false;
@@ -195,13 +215,33 @@ void manageBattery(void *parameter)
 
       if (input)
       {
-        waitForInput = true;
         inputDetected = false;
 
-        wakeUpAndRestoreState();
+        // BUGFIX (battery-init display flash/off): refresh the auto-off hold.
+        // displayHoldUntil was never set in this window, so shouldTurnOffOled()
+        // (and dimLedDisplay's hold check) had no protection and could kill the
+        // display ~1 s after the wake even though the grace window is still open.
+        displayHoldUntil = millis() + DISPLAY_HOLD_DELAY;
 
-        setLedIntensity(2);
-        showCurrentTime();
+        // BUGFIX (battery-init display flash/off): run the full wake sequence
+        // only on the FIRST input of the session. It used to run on every 100 ms
+        // poll while any input was peeked, and every wakeUpAndRestoreState()
+        // call resumed dimmingTask -- which oledWakeupTask had deliberately
+        // suspended for its brightness hold -- re-arming the dim/disable fight.
+        if (!waitForInput)
+        {
+          waitForInput = true;
+
+          wakeUpAndRestoreState();
+
+          setLedIntensity(2);
+          showCurrentTime();
+        }
+        else if (oledMana.dimmed || !oledMana.ScreenEnabled)
+        {
+          oledMana.enable();
+          oledMana.fadeIn();
+        }
 
         batterySettingsTime = now;
       }
@@ -241,7 +281,12 @@ void manageBattery(void *parameter)
       }
     }
 
-    if (!batterySleepMode)
+    // BUGFIX (battery-init display flash/off): while the 30 s waitingForPower
+    // grace window is running, do NOT fall into the batterySleepMode section:
+    // its 5 s TIMER_WAKUP_TIME would cut the BATTERY_WAIT_TIMEOUT (30 s)
+    // power-wait window short. The waitingForPower block above owns the window;
+    // this section takes over once it ends (waitingForPower == false).
+    if (!batterySleepMode || waitingForPower)
     {
       continue;
     }
@@ -513,44 +558,80 @@ void enableSleep()
 
 double readVoltage(byte pin)
 {
-  int reading = analogRead(pin);
+  // BUGFIX (ADC): configure the ADC explicitly instead of silently relying on
+  // the Arduino core default. On ESP32-C6, ADC_11db is the deprecated alias
+  // for 12 dB attenuation (the widest range), which is what the battery
+  // divider needs. analogSetWidth() is NOT compiled for ESP32-C6, so the bit
+  // width stays at the core default (12-bit). Done once via a static guard.
+  static bool adcConfigured = false;
+  if (!adcConfigured)
+  {
+    analogSetAttenuation(ADC_11db);
+    adcConfigured = true;
+  }
 
-  constexpr double c4 = -1.6000000000000e-14;
-  constexpr double c3 = 1.1817100000000e-10;
-  constexpr double c2 = -3.0121169100000e-07;
-  constexpr double c1 = 1.1090192717940e-03;
-  constexpr double c0 = 3.4143524634089e-02;
-
-  double voltage =
-      (((c4 * reading + c3) * reading + c2) * reading + c1) *
-          reading +
-      c0;
-
-  return voltage * 1000.0;
+  // BUGFIX (ADC): use the ESP-IDF calibrated reading (analogReadMilliVolts)
+  // instead of a hand-rolled 4th-order polynomial. The polynomial was copied
+  // from a different chip's ADC curve and is wrong for the ESP32-C6; the
+  // calibration driver compensates for the 1000-1200 mV Vref spread.
+  // (Noise filtering is done over TIME in getBatteryVoltage(), not here -- this
+  // returns a single calibrated reading.)
+  return (double)analogReadMilliVolts(pin);
 }
 
 float getBatteryVoltage()
 {
-  double milliVolts = readVoltage(VOLTAGE_DIVIDER_PIN);
+  // Overtime moving average: smooth the battery voltage across readings taken
+  // over time -- NOT across samples taken within one instant. A new raw sample
+  // is only taken every VOLTAGE_SAMPLE_INTERVAL_MS (so the values in the window
+  // are spread over time), and the last VOLTAGE_AVG_SAMPLES of them are averaged.
+  // Mutex-protected: the battery task (charger loop) and the UI tasks both call
+  // this, potentially concurrently.
+  static float history[VOLTAGE_AVG_SAMPLES];
+  static int count = 0;
+  static int index = 0;
+  static unsigned long lastSampleMs = 0;
+  static bool seeded = false;
+  static std::mutex avgMut;
 
-  Serial.print("milliVolts = ");
-  Serial.println(milliVolts);
+  std::lock_guard<std::mutex> lock(avgMut);
 
-  milliVolts += ADC_OFFSET;
+  unsigned long now = millis();
+  if (!seeded || (now - lastSampleMs) >= VOLTAGE_SAMPLE_INTERVAL_MS)
+  {
+    double milliVolts = readVoltage(VOLTAGE_DIVIDER_PIN);
+    // Calibration offset: SUBTRACTED from the calibrated millivolt reading
+    // before the divider scaling (see defines.h / BUGS.md #95).
+    milliVolts -= ADC_OFFSET;
+    float rawVoltage = (float)(milliVolts / ADC_VOLTAGE_DIVIDER);
 
-  float batteryVoltage =
-      milliVolts / ADC_VOLTAGE_DIVIDER;
+    history[index] = rawVoltage;
+    index = (index + 1) % VOLTAGE_AVG_SAMPLES;
+    if (count < VOLTAGE_AVG_SAMPLES)
+    {
+      count++;
+    }
+    lastSampleMs = now;
+    seeded = true;
+  }
 
-  Serial.print("batteryVoltage = ");
-  Serial.println(batteryVoltage, 6);
-
-  return batteryVoltage;
+  float sum = 0.0;
+  for (int i = 0; i < count; i++)
+  {
+    sum += history[i];
+  }
+  return sum / count;
 }
 
 int getBatteryPercentage()
 {
+  // BUGFIX (#36): read a fresh voltage instead of the global batteryVoltage,
+  // which is only refreshed every 15 s by the battery task (and was 0 before
+  // the first battery-task run / after deep-sleep wake), making the UI show 0%.
+  float voltage = getBatteryVoltage();
+
   int percentage =
-      ((batteryVoltage - MIN_VOLTAGE) /
+      ((voltage - MIN_VOLTAGE) /
        (MAX_VOLTAGE - MIN_VOLTAGE)) *
       100.0;
 

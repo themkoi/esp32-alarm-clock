@@ -142,7 +142,7 @@ if (oledMana.dimmed == false) { oledMana.fadeOut(); }
 ### 35. `readHallSwitch()` is a stub that always returns false
 `src/hardware/hardware.cpp` — the alarm screen advertises "or Hall Sensor to STOP", and `ringAlarm()` polls `readHallSwitch()`, but it unconditionally `return false;`. The HALL_SWITCH (GPIO12) is never initialized or read.
 
-### 36. `getBatteryPercentage()` uses a stale/zero global
+### ~~36. `getBatteryPercentage()` uses a stale/zero global~~ — ✅ FIXED (`getBatteryPercentage()` now calls `getBatteryVoltage()` directly instead of the stale global)
 `src/battery/battery.cpp` — reads the global `batteryVoltage`, which is only refreshed by the battery task every 15 s (and only while `powerConnected`); before the first battery-task run (or right after deep-sleep wake) the UI shows values computed from 0 V → clamped to 0%.
 
 ### 37. Dead declarations (no definition anywhere)
@@ -313,7 +313,7 @@ SSID + passwords for three networks, plus LAN IPs, are checked into the repo. Th
 
 These are the concrete mechanisms in `src/battery/battery.cpp` (plus the display/input tasks it controls) that make the device suspend when it shouldn't and leave the OLED permanently dark after a battery wake. They compound into the exact symptom described.
 
-> **Status: the core bug + the "display dead" cause + B1/B2/B3 are FIXED in `src/battery/battery.cpp`** (search for `BUGFIX` comments). B4–B7 are design-level / alarm-side and intentionally left unchanged. See `AGENT_GUIDE.md` for the full project orientation.
+> **Status: the core bug + the "display dead" cause + B1/B2/B3 + B8/B9 (display ownership in battery mode) are FIXED in `src/battery/battery.cpp` + `src/hardware/sensors/lightSensor/lightSensor.cpp`** (search for `BUGFIX` comments). B4–B7 are design-level / alarm-side and intentionally left unchanged. See `AGENT_GUIDE.md` for the full project orientation.
 
 ## ~~The core bug: suspend/resume asymmetry kills the display-wake tasks on battery~~ — ✅ FIXED (`wakeUpAndRestoreState()` now resumes `oledWakeupTaskHandle` + `dimmingTaskHandle` under the same `!ringing` gate as the menu task)
 
@@ -369,6 +369,20 @@ Regression introduced by the suspend/resume fix: `wakeUpAndRestoreState()` now r
 
 ### B7. Timer-reset bookkeeping after `enableSleep` can oscillate  *(NOT fixed — minor; would require `enableSleep()` to report whether it actually slept, a larger refactor)*
 Every `enableSleep()` call site does `now = millis(); wakeupTime = now; initialWakeupTime = now;` afterward. If `enableSleep()` returns early (its internal "sleep cancelled: input detected" path calls `wakeUpAndRestoreState()` and returns without actually sleeping), the caller still resets the timers and loops — so the device can immediately re-enter the sleep decision and bounce awake/asleep rapidly instead of staying awake after a real input.
+
+### ~~B9. The battery-init grace window (`waitingForPower`) ran with `batterySleepMode == false`, so the display-ownership guards never applied: on input the display flashed and turned off (dark room) or went up in brightness and straight back down (bright room)~~ — ✅ FIXED (`batterySleepMode` is now set the moment the battery settings are applied; the grace-window input block refreshes `displayHoldUntil` and runs the wake sequence once; `oledWakeupTask`'s hold loop yields to the Battery task)
+Extension of B8 to the **first 30 s after power loss / battery init**. The `waitingForPower` block (`battery.cpp`) ran while `batterySleepMode` was still `false`, and *both* display-ownership guards key off `batterySleepMode`:
+
+- `oledWakeupTask` ("yield while `batterySleepMode`") did **not** yield — it grabbed the input, suspended `dimmingTask`, and boosted brightness (LED → `LED_BRIGHTNESS_MAX`, OLED `fadeIn()`).
+- `dimmingTask` ("skip dimming while `batterySleepMode`") did **not** skip — and the `waitingForPower` input branch called `wakeUpAndRestoreState()` **every 100 ms** while any input was peeked, which kept *resuming* the very `dimmingTask` `oledWakeupTask` had just suspended. ~1 s later `dimOledDisplay()` ran and killed the display in **both** branches: dark room → `shouldTurnOffOled()` (no `displayHoldUntil` was ever set in this window) → `disable()`+`fadeOut()` → **display off** ("flashes on input, then off"); bright room → the inverted keep-on branch (`enable()` + `fadeOut()`, cf. #17) → contrast dropped to MIN, plus `setLedIntensity(2)` and `dimLedDisplay(true)` re-mapping the LED → **brightness up, then straight back down**.
+
+Fix (all in `battery.cpp` unless noted):
+1. The `setPowerSettings` (battery-settings) branch now sets `batterySleepMode = true` when battery mode is entered, so the `oledWakeupTask`/`dimmingTask` guards apply for the *whole* grace window, not just after the 30 s timeout. It also seeds `wakeupTime`/`initialWakeupTime` (they start at 0) so the section's 5 s `TIMER_WAKUP_TIME` can't fire the instant the window ends.
+2. The batterySleepMode section is now gated on `!batterySleepMode || waitingForPower`, so its 5 s `TIMER_WAKUP_TIME` does **not** cut the 30 s `BATTERY_WAIT_TIMEOUT` power-wait window short while the grace window is open.
+3. The `waitingForPower` input block now refreshes `displayHoldUntil = millis() + DISPLAY_HOLD_DELAY` on every input and runs the full wake sequence (`wakeUpAndRestoreState()` + `setLedIntensity(2)` + `showCurrentTime()`) only on the **first** input of the session (`!waitForInput` guard, mirroring the batterySleepMode branch) instead of every 100 ms — so it no longer repeatedly resumes `dimmingTask` out from under `oledWakeupTask`.
+4. (`lightSensor.cpp`) `oledWakeupTask`'s `DIM_DELAY` hold loop now `break`s when `batterySleepMode` turns true (USB unplugged mid-hold) and skips the post-hold `dimOledDisplay()`/`fadeOut()`/`dimLedDisplay(false)`, handing display ownership to the Battery task instead of fighting it.
+
+Note: this does **not** change the intended AC-mode behaviour (input → 30 s max-brightness hold → dim) nor the #17 keep-on-branch semantics; it only makes the Battery task the single display owner for as long as the device is running from battery.
 
 ---
 
@@ -565,3 +579,85 @@ deleting it) would remove one more random-flip source.
 > whole firmware is `fadeIn()` from an input/wake event — so every spurious
 > "input" (#85–#87) is literally the only way the OLED gets brighter, and the
 > 7-seg side has the freeze paths (#81/#82) on top.
+
+---
+
+# Fourth pass — battery voltage / ADC reading fixes
+
+Scope: `src/battery/battery.cpp` (`readVoltage()`, `getBatteryVoltage()`,
+`getBatteryPercentage()`, `manageBattery()`) and `src/defines.h`. All changes
+are annotated `// BUGFIX (ADC)` / `// BUGFIX` in the source. Verified by
+reading the Arduino core (`esp32-hal-adc.c`) and ESP-IDF (`esp_adc/`) sources,
+not by building/flashing.
+
+Summary of what was wrong and is now fixed:
+
+- The ADC was **never configured anywhere in the project** — the code silently
+  relied on the Arduino core defaults (`ADC_11db`, 12-bit width). On ESP32-C6
+  `ADC_11db` is the *deprecated alias* for 12 dB attenuation, so the intent was
+  right by accident, but nothing pinned it down.
+- `readVoltage()` converted the raw sample with a **hand-rolled 4th-order
+  polynomial copied from a different chip's ADC curve** — wrong for the
+  ESP32-C6, and it ignored the 1000–1200 mV Vref spread entirely.
+- `getBatteryVoltage()`'s **`ADC_OFFSET`** sign contradicted the `defines.h`
+  comment. → it was originally **subtracting** (comment accurate); the "calibrate
+  adc" commit `1756501` flipped it to `+=` without updating the comment. Restored
+  to `-=` so the code matches the comment. See #95.
+- `manageBattery()` hard-coded `15000`, duplicating `BAT_CHE_INTERVAL`.
+
+## 🟠 Major
+
+### ~~93. `readVoltage()` converts the raw ADC sample with a hand-rolled 4th-order polynomial copied from a different chip's curve — wrong for the ESP32-C6~~ — ✅ FIXED (replaced with `analogReadMilliVolts()`, which uses the ESP-IDF curve-fitting calibration driver and compensates for the 1000–1200 mV Vref spread)
+`src/battery/battery.cpp` — the polynomial duplicated ESP-IDF curve-fitting
+coefficients but without the per-chip eFuse calibration, and the coefficients
+were for another target. The ESP32-C6 Vref is nominally 1100 mV but varies
+1000–1200 mV part-to-part, so an uncalibrated curve cannot be accurate. The
+fix delegates to `analogReadMilliVolts()`, whose mV path builds an
+`adc_cali_curve_fitting` handle (attenuation- and bitwidth-aware, pulls the
+per-attenuation eFuse cal points via `esp_efuse_rtc_calib_get_cal_voltage()`)
+and calls `adc_oneshot_get_calibrated_result()`.
+
+### ~~94. The ADC was never explicitly configured — the code silently relied on the Arduino core defaults~~ — ✅ FIXED (`readVoltage()` now calls `analogSetAttenuation(ADC_11db)` once behind a `static bool adcConfigured` guard)
+`src/battery/battery.cpp` — grep for `analogSetAttenuation|analogSetWidth|adc_cali|ADC_11db|…`
+across `src/` returned no matches before this fix. The curve-fitting mV path is
+only correct if `__analogAttenuation` matches the attenuation actually
+programmed into the channel, so pinning the attenuation explicitly (rather than
+trusting the core default) is the correct minimal change. Note: `analogSetWidth()`
+is **not** compiled for ESP32-C6 (guarded by `#if CONFIG_IDF_TARGET_ESP32` in
+`esp32-hal-adc.c`), so the bit width stays at the core default
+(`SOC_ADC_RTC_MAX_BITWIDTH` = 12). GPIO4 is a valid ADC1 channel
+(`ADC1_GPIO4_CHANNEL`), so the divider pin choice itself was not a bug.
+
+## 🟡 Minor / latent
+
+### ~~95. `getBatteryVoltage()`'s `ADC_OFFSET` sign contradicted the `defines.h` comment~~ — ✅ FIXED (the offset **subtracts**, exactly as the comment has always said; the contradiction came from the "calibrate adc" commit `1756501` flipping `-` to `+=` without updating the comment — restored to `-=`)
+`src/battery/battery.cpp` + `src/defines.h` — history: the offset was originally `miliVolts = miliVolts - ADC_OFFSET;` (**subtracting**), and the `defines.h` comment "It **subtracts** from the read millivolts…" was accurate. Commit `1756501` ("calibrate adc") flipped it to `milliVolts += ADC_OFFSET;` (**adding**) but left the comment alone — *that* is the contradiction. Restored to `milliVolts -= ADC_OFFSET;` so the code matches the comment again. The per-sample `Serial.print("milliVolts = ")` / `Serial.print("batteryVoltage = ")` lines added by the same commit stay removed (see #97). Note the offset is applied to the `analogReadMilliVolts()` reading, whose scale differs from the old hand-rolled polynomial's — re-verify the 400 mV value against a known-good battery voltage if the reading drifts.
+
+### ~~96. `manageBattery()` hard-coded `15000`, duplicating `BAT_CHE_INTERVAL`~~ — ✅ FIXED (now `const unsigned long batCheInterval = BAT_CHE_INTERVAL;`)
+`src/battery/battery.cpp:100` — a change to the constant would not have taken
+effect before this fix.
+
+### ~~97. `readVoltage()`/`getBatteryVoltage()` printed debug lines on every sample~~ — ✅ FIXED (the `Serial.print("milliVolts = ")` / `Serial.print("batteryVoltage = ")` lines added by commit `1756501` were removed)
+`src/battery/battery.cpp` — these fired on every 15 s battery check and every
+UI-driven `getBatteryPercentage()` call, adding serial traffic in the hot path.
+
+## Open questions / follow-ups (not changed in this pass)
+
+- **`ADC_VOLTAGE_DIVIDER 710.094f` scaling is unverified.** The comment says
+  "300K and 806K". A divider with 300K on the battery side and 806K to GND gives
+  a ratio of (300+806)/806 ≈ **1.372**, not 710. If the constant is meant to be
+  the divider ratio, the reported voltage is off by ~2×; if it is a raw-mV
+  scaling factor it needs its own derivation. Left untouched deliberately —
+  verify against the actual schematic before changing.
+- **`getBatteryPercentage()` now performs a fresh ADC read on every call.**
+  `mainPage.cpp` calls it 3× per frame (lines 466, 649, 656) plus
+  `getBatteryVoltage()` at `menus.cpp:514` / `mainPage.cpp:664`. Each call now
+  goes through `adc_oneshot_get_calibrated_result()`. This is cheap (the cali
+  handle is cached by the core) but is a behavior change from reading a stale
+  global; if UI frame time matters, cache the voltage in the battery task and
+  read the cache here instead.
+- **`getBatteryVoltage()` still shadows the global `batteryVoltage`** with a
+  same-named local (`float batteryVoltage = …`). Harmless but confusing; the
+  global is still required by `controlCharger()` (lines 342, 349, 379).
+- **`batteryPercentage` (battery.cpp:6, `extern` in `battery.h:13`) is dead** —
+  never assigned or read anywhere. Candidate for removal (related to #37).

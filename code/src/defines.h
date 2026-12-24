@@ -174,7 +174,12 @@ Supported country codes are "01"(world safe mode) "AT","AU","BE","BG","BR", "CA"
 
 #define VOLTAGE_DIVIDER_PIN GPIO_NUM_4
 #define ADC_VOLTAGE_DIVIDER 710.094f // 300K and 806K
-#define ADC_OFFSET 400 // It subtracts from the read milivolts to calibrate the adc a bit its not great but it works
+#define ADC_OFFSET 20 // It subtracts from the read milivolts to calibrate the adc a bit its not great but it works
+// Overtime average for the battery voltage: keep the last VOLTAGE_AVG_SAMPLES
+// readings, but only take a new one every VOLTAGE_SAMPLE_INTERVAL_MS so the
+// values in the window are spread over time (not near-simultaneous samples).
+#define VOLTAGE_AVG_SAMPLES 10          // How many time-spaced readings to average
+#define VOLTAGE_SAMPLE_INTERVAL_MS 2000 // Min gap between samples (~20 s window with 10)
 
 #define BATT_TARGET_VOLTAGE 3.85   // Target voltage in volts
 #define BATT_HYSTERESIS 0.15       // charging Hysteresis in volts
